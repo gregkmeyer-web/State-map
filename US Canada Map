@@ -1,0 +1,145 @@
+"""
+Merge an authoritative USA+Canada SVG into a single SVG where each state/province is
+a top-level element with data-state and data-region attributes, and regions defined
+per the user's mapping.
+
+Requirements:
+    pip install requests lxml
+
+Notes:
+ - This script expects the source SVG to contain elements with recognizable IDs or
+   title/labels for each state/province (common sources like Wikimedia maps use
+   two-letter IDs like 'NY', 'CA', etc.).
+ - You can change SOURCE_SVG_URL to point to the exact SVG file you prefer.
+ - Check license requirements of the source (Wikimedia CC-BY-SA requires attribution).
+"""
+
+import requests
+from lxml import etree
+from io import BytesIO
+
+# ---- EDIT THIS: choose your source SVG URL ----
+# Example common source (Wikimedia file page for "BlankMap-USA-states-Canada-provinces")
+# Direct raw file URL for that file (you can paste the raw .svg download URL here):
+SOURCE_SVG_URL = "https://upload.wikimedia.org/wikipedia/commons/5/55/BlankMap-USA-states-Canada-provinces%2C_HI_closer.svg"
+# If you prefer simplemaps' North America svg, replace the URL accordingly.
+
+# ---- Region mapping (state code -> region number) ----
+region_map = {
+    # Region 1
+    "ME": "1","VT": "1","MA": "1","RI": "1","CT": "1","NY": "1","NJ": "1","NH": "1",
+    # Region 2
+    "PA": "2","DE": "2","MD": "2","DC": "2","VA": "2","WV": "2","KY": "2",
+    # Region 3
+    "MI": "3","WI": "3","OH": "3","IN": "3","IL": "3",
+    # Region 4
+    "NC": "4","TN": "4","SC": "4","GA": "4","AL": "4","MS": "4","FL": "4",
+    # Region 5
+    "MN": "5","ND": "5","SD": "5","IA": "5","NE": "5","MO": "5","KS": "5",
+    # Region 6
+    "AR": "6","OK": "6","LA": "6","TX": "6",
+    # Region 7
+    "MT": "7","WY": "7","CO": "7","UT": "7","NM": "7","AZ": "7",
+    # Region 8
+    "ID": "8","WA": "8","OR": "8","NV": "8","CA": "8",
+    # Region 9
+    "HI": "9",
+    # Region 0 -> Canada provinces/territories; we will set any Canadian province to region 0
+}
+
+# List of CAN province two-letter IDs commonly used in SVG maps (if present)
+canada_provinces = [
+    "AB","BC","MB","NB","NL","NS","ON","PE","QC","SK",
+    "NT","NU","YT"  # territories
+]
+
+# add Canada provinces to region_map as region 0
+for c in canada_provinces:
+    region_map[c] = "0"
+
+# ---- fetch source SVG ----
+print("Downloading source SVG...")
+r = requests.get(SOURCE_SVG_URL, timeout=30)
+r.raise_for_status()
+svg_bytes = r.content
+
+# ---- parse SVG ----
+parser = etree.XMLParser(ns_clean=True, recover=True)
+svg_tree = etree.parse(BytesIO(svg_bytes), parser)
+svg_root = svg_tree.getroot()
+
+SVG_NS = "http://www.w3.org/2000/svg"
+ns = {"svg": SVG_NS}
+
+# Create a new empty SVG element
+new_svg = etree.Element("{%s}svg" % SVG_NS, nsmap={None: SVG_NS})
+# copy viewBox/width/height if present
+for attr in ("viewBox","width","height","preserveAspectRatio"):
+    if svg_root.get(attr):
+        new_svg.set(attr, svg_root.get(attr))
+
+# transparent background: do not add any rect fill
+
+# Helper: find shapes that look like states/provinces
+# Typical maps store each state as <path id="NY">, etc. We'll search for elements with an 'id' that matches a state/province code.
+candidates = []
+for elem in svg_root.xpath(".//*"):
+    eid = elem.get("id") or ""
+    tag = etree.QName(elem).localname
+    if eid.upper() in region_map and tag.lower() in ("path","polygon","polyline","rect","g","circle","ellipse"):
+        candidates.append(elem)
+    # also some SVGs include <title> with state code/label; we could add more heuristics here.
+
+if not candidates:
+    # fallback: collect all top-level path elements (this may include non-state geometry)
+    candidates = svg_root.xpath(".//svg:path", namespaces=ns)
+
+print(f"Found {len(candidates)} candidate elements for states/provinces (heuristic).")
+
+# For each candidate, create a top-level element in new_svg with data attributes.
+for elem in candidates:
+    tag = etree.QName(elem).localname
+    new_el = etree.Element("{%s}%s" % (SVG_NS, tag))
+    # copy the path data (d) or points attribute, and copy transform if present
+    for a in elem.keys():
+        # copy relevant attributes (d, points, transform, id)
+        if a in ("d","points","transform","x","y","width","height","rx","ry"):
+            new_el.set(a, elem.get(a))
+    # Determine state code (prefer id)
+    state_code = (elem.get("id") or "").upper()
+    if not state_code:
+        # try <title> child:
+        title = elem.find(".//{%s}title" % SVG_NS)
+        if title is not None and title.text:
+            state_code = title.text.strip().upper()
+    if not state_code:
+        # fallback: generate an id
+        state_code = "unknown_%d" % (len(new_svg)+1)
+    # assign id and data-state
+    new_el.set("id", state_code)
+    new_el.set("data-state", state_code)
+    # map to region if possible
+    region = region_map.get(state_code, None)
+    # If element is a Canadian group (some svg files have provinces grouped under 'CAN' etc.), treat as region 0
+    if region is None and state_code.startswith("CAN"):
+        region = "0"
+    if region is None:
+        # final fallback: if it's a Canadian province name in full, map to 0
+        if state_code in ("CAN","CANADA"):
+            region = "0"
+        else:
+            region = ""
+    if region != "":
+        new_el.set("data-region", region)
+    # set a default style for stroke only (so boundaries are visible); users can style later via CSS
+    new_el.set("fill","none")
+    new_el.set("stroke","#000")
+    new_el.set("stroke-width","0.5")
+    new_svg.append(new_el)
+
+# Write output
+out_tree = etree.ElementTree(new_svg)
+out_path = "us-canada-regions.svg"
+out_tree.write(out_path, pretty_print=True, xml_declaration=True, encoding="utf-8")
+print("Wrote:", out_path)
+print("Note: verify that each element's id/data-state matches the state code convention used in the source SVG.")
